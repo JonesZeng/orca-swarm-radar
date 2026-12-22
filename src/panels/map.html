@@ -1,0 +1,308 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Swarm Map</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        --paper: var(--orca-card, Canvas);
+        --ink: var(--orca-foreground, CanvasText);
+        --wash: var(--orca-background, Canvas);
+        --line: var(--orca-border, #8885);
+        --soft: var(--orca-muted-foreground, GrayText);
+        --brand: var(--orca-primary, #16887b);
+        --error: var(--orca-destructive, #d24442);
+        --good: var(--orca-success, #25844c);
+        --warn: var(--orca-warning, #b36a12);
+        --edge: color-mix(in srgb, var(--soft) 75%, var(--paper));
+        --pad: clamp(10px, 2vw, 24px);
+      }
+      html.dark { color-scheme: dark; --good: var(--orca-success, #86dca6); --warn: var(--orca-warning, #ffc274); }
+      html.light { color-scheme: light; }
+      * { box-sizing: border-box; }
+      [hidden], details:not([open]) > :not(summary) { display: none !important; }
+      html, body, #app { height: 100%; margin: 0; }
+      body {
+        color: var(--ink); background: var(--wash); font: 13px/1.55 var(--orca-font-sans, system-ui, sans-serif);
+        font-variant-numeric: tabular-nums; overflow-wrap: anywhere;
+      }
+      #app, .drawer { display: flex; flex-direction: column; }
+      button, select, .action-btn {
+        font: inherit; font-weight: 550; font-size: 12px; line-height: 1.3; min-width: 0; color: inherit;
+        border: 1px solid var(--line); background: var(--paper); border-radius: 7px;
+        cursor: pointer; padding: 6px 10px; text-decoration: none;
+      }
+      button:hover, select:hover, .action-btn:hover { border-color: var(--brand); color: var(--brand); }
+      :focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; }
+      button:disabled { color: var(--soft); cursor: default; }
+      .topbar, .controls, .group, .tabs, .node-head, .badges, footer, .drawer-head, .facts, .peers, .lane summary, .anchor-bar, .anchor-actions {
+        display: flex; align-items: center; gap: 7px;
+      }
+      header { flex: none; padding: 9px var(--pad); border-bottom: 1px solid var(--line); background: var(--paper); }
+      .topbar, .controls { white-space: nowrap; }
+      .topbar { margin-bottom: 7px; }
+      .tabs { gap: 13px; }
+      .tabs button {
+        padding: 6px 2px; font-size: 13px; background: none; border: none; border-bottom: 2px solid transparent;
+        border-radius: 0; font-weight: 650; color: var(--soft);
+      }
+      .tabs [aria-selected=true], .tabs button:hover { border-color: var(--brand); color: var(--brand); }
+      select { flex: 1; max-width: 640px; text-overflow: ellipsis; margin-inline: 6px auto; }
+      .pill, .model {
+        display: inline-flex; align-items: center; border-radius: 18px; padding: 2px 8px;
+        color: var(--soft); background: color-mix(in srgb, currentColor 9%, var(--paper));
+        font-size: 11px; font-weight: 600; line-height: 1.5;
+      }
+      .model { font-family: var(--orca-font-mono, monospace); font-size: 10px; border-radius: 5px; }
+      #source-pill { color: var(--brand); }
+      #status-pill { max-width: 24vw; display: block; overflow: hidden; text-overflow: ellipsis; }
+      #status-pill::before { content: "●"; margin-right: 6px; color: var(--tone, var(--good)); }
+      #btn-refresh { font: 18px/1 system-ui; padding: 0; width: 31px; height: 31px; flex: none; }
+      .controls { gap: 8px; }
+      .controls .spacer { flex: 1; }
+      .controls button, .controls .action-btn { font-size: 12px; padding: 5px 9px; }
+      .group { gap: 0; border: 1px solid var(--line); border-radius: 8px; padding: 2px; background: var(--wash); }
+      .group button { border: none; background: transparent; border-radius: 5px; padding-block: 4px; color: var(--soft); }
+      .group button:hover { color: var(--brand); }
+      button[aria-pressed=true], button[aria-pressed=true]:hover,
+      .group button[aria-pressed=true], .primary, .primary:hover {
+        background: var(--brand); color: var(--orca-primary-foreground, white); border-color: transparent;
+      }
+      #zoom-reset { font: 12px var(--orca-font-mono, monospace); }
+      #btn-toggle-retired, #btn-archive { border-radius: 18px; }
+      #btn-archive::before { content: "▤"; margin-right: 4px; }
+      .short { display: none; }
+      .anchor-bar {
+        flex: none; padding: 6px var(--pad); border-bottom: 1px solid var(--line);
+        background: color-mix(in srgb, var(--brand) 7%, var(--paper));
+        justify-content: space-between; min-width: 0; gap: 8px;
+      }
+      .anchor-info { display: flex; align-items: center; gap: 7px; min-width: 0; flex: 1; }
+      .anchor-tag { color: var(--brand); flex: none; }
+      .anchor-text { font-size: 12px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+      .anchor-actions { flex: none; gap: 5px; }
+      .anchor-actions button { padding: 3px 8px; font-size: 11px; }
+      main { display: flex; min-height: 0; flex: 1; position: relative; }
+      .canvas-pane { flex: 1; min-width: 0; position: relative; }
+      #graph-host {
+        height: 100%; overflow: auto; overscroll-behavior: contain; scrollbar-width: thin;
+        background: radial-gradient(color-mix(in srgb, var(--soft) 20%, transparent) .8px, transparent 1px) 0 0 / 18px 18px, var(--wash);
+      }
+      #graph-host[data-mode=dag] { cursor: grab; user-select: none; }
+      .canvas-pane:has(#minimap:not([hidden])) #graph-host { height: calc(100% - 56px); }
+      .legend {
+        display: none; gap: 15px; height: 56px; padding: 0 12px; align-items: center; color: var(--soft);
+        border-top: 1px solid var(--line); background: var(--paper); font-size: 11px;
+      }
+      #minimap:not([hidden]) + .legend { display: flex; }
+      .legend span::before { display: inline-block; content: ""; width: 22px; margin: 0 6px 3px 0; border-top: 2px solid var(--edge); }
+      .legend span + span::before { border-top: 1px dashed var(--brand); }
+      #graph-host.panning { cursor: grabbing; }
+      #dag-canvas { position: relative; margin-inline: auto; }
+      #dag-canvas > * { position: absolute; }
+      .stage-label {
+        left: 28px; background: var(--wash); color: var(--soft); font-size: 11px; font-weight: 650;
+        padding: 1px 5px; letter-spacing: .04em; border-radius: 4px;
+      }
+      .edges { inset: 0; pointer-events: none; }
+      .edge { fill: none; stroke-width: 1.55; stroke-linejoin: round; stroke: var(--edge); }
+      .edge-mention { stroke: var(--brand); stroke-width: 1.25; stroke-dasharray: 4 4; opacity: 0.14; }
+      .spotlight .edge:not(.active) { opacity: .22; }
+      .spotlight .edge-mention:not(.active) { opacity: .05; }
+      .edge.active { opacity: 1; stroke: var(--brand); stroke-width: 2.3; }
+      .edge-label { display: none; }
+      .edge-label.active { display: block; }
+      .edge-label rect { fill: var(--paper); stroke: var(--brand); }
+      .edge-label text { fill: var(--brand); font-size: 11px; font-weight: 650; }
+      .node-card {
+        display: flex; flex-direction: column; gap: 8px; position: relative; min-width: 0; cursor: pointer;
+        padding: 13px 14px 9px; background: var(--paper); border: 1px solid var(--line); border-radius: 11px;
+        box-shadow: 0 2px 4px #30281c08, 0 6px 18px #30281c05;
+      }
+      .node-card::before {
+        content: ""; height: 3.5px; background: var(--tone); position: absolute; inset: -1px 4px auto;
+        border-radius: 8px 8px 0 0;
+      }
+      .accent { --tone: var(--brand); }
+      .neutral { --tone: var(--soft); }
+      .warning { --tone: var(--warn); }
+      .success { --tone: var(--good); }
+      .danger { --tone: var(--error); }
+      .node-head { flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 6px; }
+      .badges { gap: 5px; max-width: 100%; flex-wrap: wrap; }
+      .node-title {
+        background: transparent; text-align: left; font-size: 14px; font-weight: 700; padding: 0;
+        line-height: 1.48; border: none; border-radius: 2px; overflow-wrap: anywhere;
+      }
+      .node-title::after { content: ""; position: absolute; inset: 0; }
+      .status { color: var(--tone); }
+      .node-desc {
+        color: var(--soft); line-height: 1.6; display: -webkit-box; -webkit-box-orient: vertical;
+        -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; text-wrap: pretty;
+      }
+      .danger .node-desc { color: var(--error); }
+      .node-card footer { margin-top: auto; min-height: 24px; color: var(--soft); font-size: 11.5px; }
+      .quick-focus {
+        margin-left: auto; position: relative; padding: 2px 7px; border: none; color: var(--brand);
+        background: var(--wash); opacity: 0; font-size: 15px;
+      }
+      .node-card:hover .quick-focus, .node-card:focus-within .quick-focus, .selected .quick-focus { opacity: 1; }
+      .node-card.selected, .node-card:hover, .node-card:focus-within {
+        outline: 2px solid var(--tone); outline-offset: 2px;
+        box-shadow: 0 4px 18px color-mix(in srgb, var(--tone) 14%, transparent);
+      }
+      .node-card.related { border-color: var(--brand); }
+      .node-card.dimmed { opacity: .65; }
+      #minimap {
+        position: absolute; bottom: 6px; right: 12px; width: clamp(92px, 12vw, 165px); height: 44px;
+        background: var(--wash); padding: 4px; cursor: crosshair; touch-action: none;
+      }
+      #minimap svg { width: 100%; height: 100%; display: block; }
+      #minimap .view { stroke: var(--brand); stroke-width: 1.5; fill: var(--brand); fill-opacity: .1; vector-effect: non-scaling-stroke; }
+      #node-flow { max-width: 690px; margin: auto; padding: 5px 13px 20px; }
+      .lane summary { padding: 10px 3px; font-weight: 650; font-size: 12px; color: var(--soft); cursor: pointer; }
+      .lane summary::before { content: "›"; font: bold 18px/1 system-ui; }
+      .lane[open] summary::before { transform: rotate(90deg); }
+      .lane.completed:not([open]) summary {
+        border: 1px solid var(--line); margin-block: 9px; padding: 7px 12px; color: var(--good);
+        background: var(--paper); border-radius: 20px;
+      }
+      .lane .node-card { margin-bottom: 12px; }
+      .empty { color: var(--soft); padding: 30px; text-align: center; }
+      .archive { max-width: 660px; margin: 32px auto; padding: 20px; border: 1px solid var(--line); background: var(--paper); border-radius: 12px; }
+      #drawer-resizer { flex: 0 0 12px; display: grid; place-items: center; cursor: col-resize; touch-action: none; }
+      #drawer-resizer::before { content: ""; width: 4px; height: 52px; border-radius: 4px; background: var(--line); }
+      #drawer-resizer:hover::before, .resizing #drawer-resizer::before { background: var(--brand); }
+      .resizing, .resizing * { cursor: col-resize !important; user-select: none; }
+      .drawer { flex: none; background: var(--paper); min-width: 0; border-left: 1px solid var(--line); }
+      .drawer-head { padding: 16px 16px 8px; justify-content: space-between; max-height: 28%; overflow: auto; }
+      h2, h3, p, pre { margin: 0; }
+      h2 { font-size: 16px; line-height: 1.5; }
+      h3 { font-size: 13px; color: var(--brand); margin: 16px 0 7px; }
+      #drawer-close { flex: none; color: var(--soft); font-size: 16px; }
+      .drawer .tabs { padding: 0 16px; border-bottom: 1px solid var(--line); gap: 16px; }
+      .drawer .tabs button { padding-block: 10px; }
+      #drawer-content { overflow: auto; flex: 1; padding: 18px; font-size: 14px; line-height: 1.7; }
+      .facts, .peers { flex-wrap: wrap; }
+      .facts .pill { max-width: 100%; font-size: 12px; }
+      .primary { margin-top: 14px; padding: 8px 12px; }
+      .progress, .decision { background: color-mix(in srgb, var(--tone) 6%, var(--paper)); border-radius: 7px;
+        border-left: 3px solid var(--tone); padding: 11px 13px; margin-top: 16px; }
+      .progress h3, .decision h3 { color: var(--tone); margin-top: 0; }
+      .progress.danger { color: var(--error); }
+      .decision { --tone: var(--warn); }
+      .decision ol { padding-left: 21px; margin: 8px 0 0; }
+      .decision li { padding: 5px; }
+      .decision li::marker { color: var(--warn); font-weight: 700; }
+      .peer { overflow-wrap: anywhere; text-align: left; line-height: 1.55; color: var(--brand); }
+      #drawer-content details { border-bottom: 1px solid var(--line); padding-block: 14px; }
+      #drawer-content summary { cursor: pointer; font-weight: 650; }
+      #drawer-content details p, pre { background: var(--wash); margin-top: 9px; border-radius: 6px;
+        white-space: pre-wrap; padding: 11px; font: 12px/1.75 var(--orca-font-mono, monospace); }
+      #notice { position: fixed; z-index: 4; inset: auto 14px 14px; margin: auto; width: fit-content;
+        max-width: calc(100% - 28px); background: var(--ink); color: var(--paper); border-radius: 8px; padding: 8px 12px; }
+      @media (max-width: 760px) {
+        .controls, .topbar, .tabs { gap: 5px; }
+        .controls button, .controls .action-btn { font-size: 11px; padding: 5px 7px; }
+        #status-pill { max-width: 15vw; }
+        .tabs button { font-size: 12px; }
+        .node-card { padding-inline: 12px; }
+      }
+      @media (max-width: 560px) {
+        .short { display: inline; }
+        .long, #drawer-resizer, #zoom-fit, #btn-archive::before { display: none; }
+        .drawer { position: fixed; inset: 0; z-index: 2; width: 100% !important; border: none; }
+        .drawer-head { justify-content: flex-start; padding: 8px 12px; }
+        #drawer-close { order: -1; font-size: 13px; height: 38px; color: var(--brand); }
+        .quick-focus { opacity: 1; }
+        #minimap { width: 88px; }
+        header { padding-block: 7px; }
+        .controls { gap: 4px; }
+        .controls button, .controls .action-btn { padding: 5px; }
+        .controls .group { padding: 1px; }
+        #status-pill { font-size: 10px; padding-inline: 5px; max-width: 55px; }
+        #status-pill::before { margin-right: 3px; }
+        select { margin: 0; font-size: 12px; padding-inline: 4px; }
+        #source-pill { font-size: 10px; padding-inline: 4px; }
+        .anchor-bar { padding-block: 5px; gap: 5px; }
+        .anchor-tag { font-size: 10px; padding: 1px 6px; }
+        .archive { margin: 15px; }
+      }
+      @media (max-width: 560px) and (prefers-reduced-motion: no-preference) {
+        .drawer:not([hidden]) { animation: reveal .16s ease-out; }
+        @keyframes reveal { from { transform: translateX(12%); opacity: .4; } }
+      }
+      @media (max-width: 420px) {
+        .controls { gap: 3px; }
+        .controls button, .controls .action-btn { padding-inline: 4px; }
+        #zoom-reset { font-size: 10px; }
+      }
+    </style>
+  </head>
+  <body>
+    <div id="app">
+      <header>
+        <div class="topbar">
+          <div class="tabs" role="tablist" aria-label="Data source">
+            <button id="tab-swarm" role="tab" aria-selected="true">Swarm</button>
+            <button id="tab-orch" role="tab" aria-selected="false" aria-label="Orchestration">Orch<span class="long">estration</span></button>
+          </div>
+          <select id="entity-select" aria-label="Select Swarm or Run"></select>
+          <span id="source-pill" class="pill" hidden>Remote</span>
+          <span id="status-pill" class="pill">Loading</span>
+          <button id="btn-refresh" aria-label="Refresh" title="Refresh">↻</button>
+        </div>
+        <div class="controls">
+          <div class="group" role="group" aria-label="Layout mode">
+            <button data-layout="auto" aria-pressed="true">Auto</button>
+            <button data-layout="flow" aria-pressed="false">Flow</button>
+            <button data-layout="dag" aria-pressed="false">Graph</button>
+          </div>
+          <div class="group" id="zoom" role="group" aria-label="Zoom" hidden>
+            <button id="zoom-out" title="Zoom out">−</button>
+            <button id="zoom-reset" title="Reset zoom">100%</button>
+            <button id="zoom-in" title="Zoom in">+</button>
+            <button id="zoom-fit" title="Fit to view">Fit</button>
+          </div>
+          <button id="btn-toggle-retired" aria-pressed="false" hidden></button>
+          <button id="btn-archive" aria-pressed="false" hidden>Archive</button>
+          <span class="spacer"></span>
+        </div>
+      </header>
+      <div id="anchor-bar" class="anchor-bar" hidden>
+        <div class="anchor-info">
+          <span class="pill anchor-tag">Current workspace</span>
+          <span id="anchor-text" class="anchor-text"></span>
+          <span id="anchor-status" class="pill status"></span>
+        </div>
+        <div class="anchor-actions">
+          <button id="btn-anchor-inspect" type="button">Inspect</button>
+          <button id="btn-anchor-focus" type="button" hidden>Focus</button>
+        </div>
+      </div>
+      <main>
+        <section class="canvas-pane" aria-label="Topology graph">
+          <div id="graph-host"></div>
+          <button id="minimap" title="Click or drag to pan" aria-label="Minimap" hidden></button>
+          <div class="legend"><span>Assigned / Dep</span><span>@ Mention</span></div>
+        </section>
+        <div id="drawer-resizer" role="separator" aria-orientation="vertical" aria-label="Resize detail drawer" tabindex="0" hidden></div>
+        <aside id="detail-drawer" class="drawer" aria-label="Node details" hidden>
+          <div class="drawer-head">
+            <h2 id="drawer-title"></h2>
+            <button id="drawer-close" aria-label="Close details"><span class="long">×</span><span class="short">← Back</span></button>
+          </div>
+          <div class="tabs" role="tablist" aria-label="Detail tabs">
+            <button id="summary-tab" role="tab" aria-selected="true">Summary</button>
+            <button id="logs-tab" role="tab" aria-selected="false">Logs</button>
+          </div>
+          <div id="drawer-content" role="tabpanel"></div>
+        </aside>
+      </main>
+      <div id="notice" role="status" hidden></div>
+    </div>
+    <script type="module" src="./map.ts"></script>
+  </body>
+</html>

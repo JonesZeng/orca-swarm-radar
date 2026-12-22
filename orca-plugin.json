@@ -1,0 +1,178 @@
+{
+  "manifestVersion": 2,
+  "execution": "trusted-worker",
+  "id": "swarm-radar",
+  "publisher": "joneszeng",
+  "name": "Swarm Radar",
+  "version": "1.0.0",
+  "license": "MIT",
+  "description": "Signal-first read-only observer for AGY /swarm sessions and Orca Orchestration runs with adaptive topology maps, workspace auto-anchoring, and keyboard triage.",
+  "author": {
+    "name": "JonesZeng",
+    "url": "https://github.com/JonesZeng"
+  },
+  "repository": "https://github.com/JonesZeng/orca-swarm-radar",
+  "homepage": "https://github.com/JonesZeng/orca-swarm-radar",
+  "icon": "media/icon.png",
+  "cover": {
+    "path": "media/cover.png",
+    "alt": "Swarm Radar Focus triage panel alongside the adaptive 1x8 Swarm Map topology graph"
+  },
+  "screenshots": [
+    {
+      "path": "media/screenshot-focus.png",
+      "alt": "Swarm Radar Focus and Signals views showing current-workspace anchor, pending decision gate, stalled worker context, and high-signal feed",
+      "caption": "Signal-first Focus triage with Current Workspace auto-anchoring and high-signal board/mail feed"
+    },
+    {
+      "path": "media/screenshot-map-dark.png",
+      "alt": "Swarm Map adaptive 1x8 topology graph in dark theme with workspace anchor strip and inspector drawer",
+      "caption": "Adaptive 1x8 Swarm Map with spotlighted connections, minimap, and summary drawer (dark theme)",
+      "theme": "dark"
+    },
+    {
+      "path": "media/screenshot-map-light.png",
+      "alt": "Swarm Map multi-stage Orchestration DAG in light theme highlighting a pending decision gate",
+      "caption": "Multi-stage Orchestration DAG with pending decision gate details and one-click focus (light theme)",
+      "theme": "light"
+    }
+  ],
+  "engines": {
+    "orca": ">=1.4.291"
+  },
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "capabilities": [
+    { "kind": "workspace:read" },
+    { "kind": "workspace:write" },
+    { "kind": "agent:read" },
+    { "kind": "notifications:show" },
+    { "kind": "storage:own" },
+    { "kind": "settings:own" }
+  ],
+  "contributes": {
+    "panels": [
+      {
+        "id": "overview",
+        "title": "Swarm Radar",
+        "icon": "activity",
+        "ui": "components",
+        "entry": "src/panels/overview.tsx"
+      },
+      {
+        "id": "map",
+        "title": "Swarm Map",
+        "icon": "layers",
+        "ui": "html",
+        "whenHidden": "keep",
+        "entry": "src/panels/map.html"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "summary",
+        "text": "Radar …",
+        "icon": "activity",
+        "tone": "neutral",
+        "tooltip": "Swarm Radar — click to refresh status",
+        "command": "swarm-radar.refresh"
+      }
+    ],
+    "commands": [
+      {
+        "id": "swarm-radar.refresh",
+        "title": "Swarm Radar: Refresh Now",
+        "when": "global"
+      },
+      {
+        "id": "swarm-radar.locateWorkspace",
+        "title": "Swarm Radar: Locate Current Workspace",
+        "when": "global"
+      },
+      {
+        "id": "swarm-radar.nextAttention",
+        "title": "Swarm Radar: Focus Next Needs You / Failure / Stall",
+        "when": "global"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "swarm-radar.nextAttention",
+        "key": "Mod+Shift+Alt+N",
+        "when": "global"
+      }
+    ],
+    "events": [
+      { "on": "agent.status.changed" },
+      { "on": "workspace.changed" },
+      { "on": "workspace.created" },
+      { "on": "workspace.removed" }
+    ],
+    "settings": [
+      {
+        "key": "sourceMode",
+        "title": "Data source mode",
+        "description": "Choose whether to observe local machine state, a remote Swarm Radar API server, or automatically fall back to remote when local has no active runs and a Remote API URL is configured.",
+        "type": "string",
+        "enum": ["auto", "remote", "local"],
+        "enumLabels": [
+          "Auto (local first; remote fallback when configured)",
+          "Remote API only",
+          "Local machine only"
+        ],
+        "default": "auto"
+      },
+      {
+        "key": "remoteApiUrl",
+        "title": "Remote API URL",
+        "description": "Optional Swarm Radar HTTP API endpoint(s) for remote observation (comma-separated fallback URLs supported, http:// or https://). Leave empty for local-only mode.",
+        "type": "string",
+        "default": "",
+        "placeholder": "http://127.0.0.1:8111"
+      },
+      {
+        "key": "extraAgyRoots",
+        "title": "Extra AGY data roots",
+        "description": "Additional Antigravity CLI/session directories to scan for /swarm state (newline- or comma-separated paths).",
+        "type": "string",
+        "multiline": true,
+        "default": "",
+        "placeholder": "/path/to/antigravity-data"
+      },
+      {
+        "key": "notifyOnAttention",
+        "title": "Notify on new decisions, failures, or stalls",
+        "description": "Show one deduplicated desktop notification per newly appearing pending decision gate, failed dispatch/member, or stalled worker/member.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "stallThresholdMin",
+        "title": "Stall threshold (minutes)",
+        "description": "Flag active Swarm members or Orchestration workers with no recent activity past this threshold.",
+        "type": "integer",
+        "default": 10,
+        "minimum": 1,
+        "maximum": 240
+      },
+      {
+        "key": "activeWindowHours",
+        "title": "Active window (hours)",
+        "description": "Swarms modified within this window appear in Active Focus; older swarms collapse into Archive.",
+        "type": "integer",
+        "default": 24,
+        "minimum": 1,
+        "maximum": 168
+      },
+      {
+        "key": "pollIntervalSec",
+        "title": "Poll interval (seconds)",
+        "description": "Background refresh cadence for the status bar and live panel updates.",
+        "type": "integer",
+        "default": 3,
+        "minimum": 1,
+        "maximum": 60
+      }
+    ]
+  }
+}
