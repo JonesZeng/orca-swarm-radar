@@ -128,12 +128,18 @@ declare module 'node:net' {
   export interface Socket {
     setEncoding(encoding: 'utf8'): void
     write(data: string): boolean
+    end(data?: string): void
     destroy(): void
     on(event: 'connect' | 'close', listener: () => void): this
     on(event: 'error', listener: (err: Error & { code?: string }) => void): this
     on(event: 'data', listener: (chunk: string | Uint8Array) => void): this
   }
+  export interface NetServer {
+    listen(path: string, listeningListener?: () => void): this
+    close(callback?: (err?: Error) => void): this
+  }
   export function createConnection(path: string): Socket
+  export function createServer(connectionListener?: (socket: Socket) => void): NetServer
 }
 
 declare module 'node:child_process' {

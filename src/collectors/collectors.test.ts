@@ -1,9 +1,11 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, assert, describe, test } from 'orca/testing'
 import { collectOrchestration, readOrchDispatchDetail } from './orchestration.ts'
+import { callRuntimeReadOnly, resolveOrcaUserDataPath } from './runtime-client.ts'
 import {
   collectSwarms,
   discoverSwarmDirs,
@@ -260,5 +262,220 @@ describe('collectors', () => {
     assert.equal(parsedRoots[0], join(fakeHome, 'one'))
     assert.equal(parsedRoots[1], '/two')
     assert.equal(parsedRoots[2], join(fakeHome, 'three'))
+  })
+
+  test('resolveOrcaUserDataPath skips orca-runtime.json by default and probes only when enableRuntimeSocketProbe=true', async () => {
+    const root = makeTempDir()
+    const userData = join(root, 'orca-ud')
+    const pluginDir = join(userData, 'plugins', 'swarm-radar')
+    mkdirSync(pluginDir, { recursive: true })
+    writeFileSync(join(userData, 'orchestration.db'), '')
+    const runtimeJsonPath = join(userData, 'orca-runtime.json')
+    const runtimeJson = JSON.stringify({
+      runtimeId: 'rt-1',
+      pid: 42424,
+      authToken: 'secret-token-never-read-by-default',
+      transports: [{ kind: 'unix', endpoint: join(root, 'orca.sock') }]
+    })
+    writeFileSync(runtimeJsonPath, runtimeJson)
+
+    const readPaths: string[] = []
+    const spyRead = async (p: string): Promise<string> => {
+      readPaths.push(p)
+      if (p === runtimeJsonPath) {
+        return runtimeJson
+      }
+      throw new Error('ENOENT')
+    }
+
+    // 1. Default (enableRuntimeSocketProbe omitted / false): NEVER reads orca-runtime.json
+    const defaultByEnv = await resolveOrcaUserDataPath({
+      pluginDir,
+      env: { ORCA_USER_DATA_PATH: userData },
+      platform: 'linux',
+      home: root,
+      ppid: 42424,
+      read: spyRead
+    })
+    assert.equal(defaultByEnv.userDataPath, userData)
+    assert.equal(defaultByEnv.runtime, null)
+    assert.equal(
+      readPaths.filter((p) => p.includes('orca-runtime.json')).length,
+      0,
+      'Must never read orca-runtime.json when enableRuntimeSocketProbe is default false'
+    )
+
+    // Ancestor discovery without env var still locates userDataPath via orchestration.db without reading orca-runtime.json
+    const defaultByAncestor = await resolveOrcaUserDataPath({
+      pluginDir,
+      env: {},
+      platform: 'linux',
+      home: root,
+      ppid: 42424,
+      enableRuntimeSocketProbe: false,
+      read: spyRead
+    })
+    assert.equal(defaultByAncestor.userDataPath, userData)
+    assert.equal(defaultByAncestor.runtime, null)
+    assert.equal(
+      readPaths.filter((p) => p.includes('orca-runtime.json')).length,
+      0,
+      'Must never read orca-runtime.json during ancestor discovery when disabled'
+    )
+
+    // 2. Opt-in (enableRuntimeSocketProbe: true): reads orca-runtime.json and returns runtime metadata
+    const optedIn = await resolveOrcaUserDataPath({
+      pluginDir,
+      env: { ORCA_USER_DATA_PATH: userData },
+      platform: 'linux',
+      home: root,
+      ppid: 42424,
+      enableRuntimeSocketProbe: true,
+      read: spyRead
+    })
+    assert.equal(optedIn.userDataPath, userData)
+    assert.ok(optedIn.runtime)
+    assert.equal(optedIn.runtime?.metadata.runtimeId, 'rt-1')
+    assert.equal(optedIn.runtime?.metadata.authToken, 'secret-token-never-read-by-default')
+    assert.ok(readPaths.some((p) => p.includes('orca-runtime.json')))
+  })
+
+  test('gates runtime socket queries behind enableRuntimeSocketProbe and falls back to DB progress/result/note', async () => {
+    const root = makeTempDir()
+    const dbPath = join(root, 'orchestration.db')
+    const sockPath = join(root, 'mock-orca.sock')
+
+    const db = new DatabaseSync(dbPath)
+    db.exec(`
+      CREATE TABLE runs (id TEXT PRIMARY KEY, objective TEXT, coordinator_handle TEXT, created_at TEXT, updated_at TEXT);
+      CREATE TABLE tasks (id TEXT PRIMARY KEY, run_id TEXT, parent_id TEXT, task_title TEXT, display_name TEXT, spec TEXT, status TEXT, deps TEXT, result TEXT, created_at TEXT, completed_at TEXT);
+      CREATE TABLE dispatch_contexts (id TEXT PRIMARY KEY, run_id TEXT, task_id TEXT, assignee_handle TEXT, assignee_pane_key TEXT, creator_dispatch_id TEXT, status TEXT, failure_count INTEGER, last_failure TEXT, termination_reason TEXT, depth INTEGER, dispatched_at TEXT, completed_at TEXT, created_at TEXT, last_heartbeat_at TEXT, progress_note TEXT, progress_updated_at TEXT);
+      CREATE TABLE worker_dispatches (dispatch_id TEXT PRIMARY KEY, state TEXT, stage TEXT, worktree_id TEXT, agent_terminal_handle TEXT, last_error TEXT, updated_at TEXT);
+      CREATE TABLE worker_presence (dispatch_id TEXT PRIMARY KEY, presence TEXT, updated_at TEXT);
+      CREATE TABLE worker_dock_facts (dispatch_id TEXT PRIMARY KEY, state TEXT, changed_at INTEGER, model TEXT, reason TEXT);
+      CREATE TABLE worker_dock_provider_failures (id TEXT PRIMARY KEY, source TEXT, changed_at INTEGER, entry TEXT);
+      CREATE TABLE decision_gates (id TEXT PRIMARY KEY, run_id TEXT, task_id TEXT, question TEXT, options TEXT, status TEXT, resolution TEXT, created_at TEXT);
+      CREATE TABLE messages (sequence INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT, run_id TEXT, from_handle TEXT, to_handle TEXT, subject TEXT, body TEXT, type TEXT, priority TEXT, created_at TEXT);
+      CREATE TABLE worker_terminal_archives (dispatch_id TEXT PRIMARY KEY, resource_id TEXT, kind TEXT, content TEXT, created_at TEXT);
+
+      INSERT INTO runs VALUES ('run_probe', 'Probe Gate Test', 'coord_1', '2026-12-08 10:00:00', '2026-12-08 11:00:00');
+      INSERT INTO tasks VALUES ('task_live', 'run_probe', NULL, 'Live worker task', NULL, 'spec', 'dispatched', '[]', 'Partial verification OK', '2026-12-08 10:05:00', NULL);
+      INSERT INTO dispatch_contexts VALUES ('ctx_live', 'run_probe', 'task_live', 'worker_1', NULL, NULL, 'dispatched', 0, NULL, NULL, 1, '2026-12-08 10:06:00', NULL, '2026-12-08 10:05:00', '2026-12-08 10:59:00', 'Running unit tests', '2026-12-08T10:59:00Z');
+      INSERT INTO worker_dispatches VALUES ('ctx_live', 'ready', 'running', 'ws_live', 'term_live', NULL, '2026-12-08 10:59:00');
+    `)
+    db.close()
+
+    const calledMethods: string[] = []
+    let socketConnections = 0
+
+    const mockServer = createServer((conn) => {
+      socketConnections += 1
+      let buf = ''
+      conn.setEncoding('utf8')
+      conn.on('data', (chunk) => {
+        buf += typeof chunk === 'string' ? chunk : new TextDecoder().decode(chunk)
+        const idx = buf.indexOf('\n')
+        if (idx === -1) return
+        const req = JSON.parse(buf.slice(0, idx)) as { id: string; method: string; authToken: string }
+        calledMethods.push(req.method)
+        let result: unknown = {}
+        if (req.method === 'orchestration.gateList') {
+          result = {
+            gates: [
+              {
+                id: 'gate_live_rt',
+                run_id: 'run_probe',
+                task_id: 'task_live',
+                question: 'Live socket gate?',
+                options: ['Yes', 'No'],
+                status: 'pending',
+                created_at: '2026-12-08T10:59:30Z'
+              }
+            ]
+          }
+        } else if (req.method === 'orchestration.workerList') {
+          result = {
+            workers: [
+              {
+                dispatch_id: 'ctx_live',
+                state: 'ready',
+                worktreeId: 'ws_live_rt',
+                terminalHandle: 'term_live_rt'
+              }
+            ]
+          }
+        } else if (req.method === 'orchestration.workerRead') {
+          result = {
+            terminal: { tail: ['LIVE SOCKET LINE 1', 'LIVE SOCKET LINE 2'], truncated: false }
+          }
+        }
+        conn.write(
+          `${JSON.stringify({ id: req.id, ok: true, result, _meta: { runtimeId: 'rt-mock' } })}\n`
+        )
+        conn.end()
+      })
+    })
+
+    await new Promise<void>((resolve) => mockServer.listen(sockPath, resolve))
+
+    try {
+      const runtimeMeta = {
+        runtimeId: 'rt-mock',
+        pid: process.ppid,
+        endpoint: sockPath,
+        authToken: 'mock-token'
+      }
+
+      // 1. Disabled by default (even if runtime metadata is passed): 0 socket connections, DB still works
+      const orchDisabled = await collectOrchestration({ dbPath, runtime: runtimeMeta })
+      assert.equal(socketConnections, 0)
+      assert.equal(orchDisabled.runtimeConnected, false)
+      assert.equal(orchDisabled.runs.length, 1)
+      assert.equal(orchDisabled.dispatches[0].worktreeId, 'ws_live')
+      assert.equal(orchDisabled.gates.length, 0)
+
+      // Detail falls back cleanly to DB progress/result/note + clear warning with 0 socket calls
+      const detailDisabled = await readOrchDispatchDetail('ctx_live', {
+        dbPath,
+        runtime: runtimeMeta,
+        enableRuntimeSocketProbe: false
+      })
+      assert.equal(socketConnections, 0)
+      assert.equal(detailDisabled.source, 'archive')
+      assert.ok(detailDisabled.lines.some((l) => l.includes('Running unit tests')))
+      assert.ok(detailDisabled.lines.some((l) => l.includes('Partial verification OK')))
+      assert.ok(detailDisabled.warning?.includes('enableRuntimeSocketProbe'))
+
+      // Non-read-only RPC is always rejected by allowlist without connecting
+      const refused = await callRuntimeReadOnly(runtimeMeta, { method: 'orchestration.workerKill' })
+      assert.equal(refused.ok, false)
+      assert.equal(refused.error?.code, 'not_permitted')
+      assert.equal(socketConnections, 0)
+
+      // 2. Opt-in enableRuntimeSocketProbe=true: enriches from read-only runtime RPCs cleanly
+      const orchEnabled = await collectOrchestration({
+        dbPath,
+        runtime: runtimeMeta,
+        enableRuntimeSocketProbe: true
+      })
+      assert.equal(orchEnabled.runtimeConnected, true)
+      assert.ok(socketConnections >= 2)
+      assert.equal(orchEnabled.gates.length, 1)
+      assert.equal(orchEnabled.gates[0].id, 'gate_live_rt')
+      assert.equal(orchEnabled.dispatches[0].worktreeId, 'ws_live_rt')
+
+      const detailEnabled = await readOrchDispatchDetail('ctx_live', {
+        dbPath,
+        runtime: runtimeMeta,
+        enableRuntimeSocketProbe: true
+      })
+      assert.equal(detailEnabled.source, 'runtime')
+      assert.deepEqual(detailEnabled.lines, ['LIVE SOCKET LINE 1', 'LIVE SOCKET LINE 2'])
+      assert.ok(calledMethods.includes('orchestration.gateList'))
+      assert.ok(calledMethods.includes('orchestration.workerList'))
+      assert.ok(calledMethods.includes('orchestration.workerRead'))
+    } finally {
+      await new Promise<void>((resolve) => mockServer.close(() => resolve()))
+    }
   })
 })

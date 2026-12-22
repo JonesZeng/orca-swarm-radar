@@ -63,7 +63,8 @@ const DEFAULT_SETTINGS: RadarSettings = {
   notifyOnAttention: true,
   stallThresholdMin: 10,
   activeWindowHours: 24,
-  pollIntervalSec: 3
+  pollIntervalSec: 3,
+  enableRuntimeSocketProbe: false
 }
 
 const DEFAULT_REFRESH_DEBOUNCE_MS = 400
@@ -76,11 +77,15 @@ export interface WorkerCollectorHooks {
   collectOrchestration?: (opts: {
     userDataPath?: string | null
     runtime?: LocatedRuntime['metadata'] | null
+    enableRuntimeSocketProbe?: boolean
     signal?: AbortSignal
   }) => Promise<RawOrchData>
   readSwarmMemberTranscript?: typeof readSwarmMemberTranscript
   readOrchDispatchDetail?: typeof readOrchDispatchDetail
-  resolveRuntime?: () => Promise<{ userDataPath: string | null; runtime: LocatedRuntime | null }>
+  resolveRuntime?: (opts?: { enableRuntimeSocketProbe?: boolean }) => Promise<{
+    userDataPath: string | null
+    runtime: LocatedRuntime | null
+  }>
   fetchRemoteSnapshot?: typeof fetchRemoteSnapshot
   fetchRemoteSwarmMemberDetail?: typeof fetchRemoteSwarmMemberDetail
   fetchRemoteOrchDispatchDetail?: typeof fetchRemoteOrchDispatchDetail
@@ -117,6 +122,10 @@ function parseSettings(raw: Record<string, unknown>): RadarSettings {
     typeof raw.notifyOnAttention === 'boolean'
       ? raw.notifyOnAttention
       : DEFAULT_SETTINGS.notifyOnAttention
+  const enableRuntimeSocketProbe =
+    typeof raw.enableRuntimeSocketProbe === 'boolean'
+      ? raw.enableRuntimeSocketProbe
+      : DEFAULT_SETTINGS.enableRuntimeSocketProbe
   const stall = Number(raw.stallThresholdMin)
   const activeWin = Number(raw.activeWindowHours)
   const poll = Number(raw.pollIntervalSec)
@@ -136,7 +145,8 @@ function parseSettings(raw: Record<string, unknown>): RadarSettings {
     pollIntervalSec:
       Number.isFinite(poll) && poll >= 1 && poll <= 60
         ? Math.round(poll)
-        : DEFAULT_SETTINGS.pollIntervalSec
+        : DEFAULT_SETTINGS.pollIntervalSec,
+    enableRuntimeSocketProbe
   }
 }
 
@@ -635,11 +645,15 @@ export default function activate(orca: OrcaWorkerApi): void {
     includeArchive?: boolean
     signal?: AbortSignal
   }): Promise<{ snapshot: ObserverSnapshot; workspaces: WorkspaceHint[] }> {
+    const enableProbe = settings.enableRuntimeSocketProbe === true
     const resolved = hooks?.resolveRuntime
-      ? await hooks.resolveRuntime()
-      : await resolveOrcaUserDataPath({ pluginDir: getPluginDir() })
+      ? await hooks.resolveRuntime({ enableRuntimeSocketProbe: enableProbe })
+      : await resolveOrcaUserDataPath({
+          pluginDir: getPluginDir(),
+          enableRuntimeSocketProbe: enableProbe
+        })
     cachedUserDataPath = resolved.userDataPath
-    cachedRuntime = resolved.runtime
+    cachedRuntime = enableProbe ? resolved.runtime : null
 
     const [swarmRes, orchRes, workspaces] = await Promise.all([
       hooks?.collectSwarms
@@ -654,12 +668,14 @@ export default function activate(orca: OrcaWorkerApi): void {
       hooks?.collectOrchestration
         ? hooks.collectOrchestration({
             userDataPath: cachedUserDataPath,
-            runtime: cachedRuntime?.metadata ?? null,
+            runtime: enableProbe ? (cachedRuntime?.metadata ?? null) : null,
+            enableRuntimeSocketProbe: enableProbe,
             signal: options.signal
           })
         : collectOrchestration({
             userDataPath: cachedUserDataPath,
-            runtime: cachedRuntime?.metadata ?? null,
+            runtime: enableProbe ? (cachedRuntime?.metadata ?? null) : null,
+            enableRuntimeSocketProbe: enableProbe,
             signal: options.signal
           }),
       fetchWorkspaces()
@@ -928,8 +944,11 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   disposables.push(
     orca.panels.handle('radar.orchDispatchDetail', async (input, { signal }): Promise<OrchDispatchDetail> => {
-      if (!latestSnapshot && settings.sourceMode !== 'local') {
-        await refresh({ broadcast: false, signal })
+      if (!latestSnapshot) {
+        await loadSettings()
+        if (settings.sourceMode !== 'local') {
+          await refresh({ broadcast: false, signal })
+        }
       }
       if (activeSourceMode === 'remote' || latestSnapshot?.source?.mode === 'remote') {
         const targetUrls = activeRemoteEndpoint || settings.remoteApiUrl
@@ -950,18 +969,26 @@ export default function activate(orca: OrcaWorkerApi): void {
         })
       }
 
-      if (!cachedUserDataPath) {
+      const enableProbe = settings.enableRuntimeSocketProbe === true
+      if (!enableProbe) {
+        cachedRuntime = null
+      }
+      if (!cachedUserDataPath || (enableProbe && !cachedRuntime)) {
         const resolved = hooks?.resolveRuntime
-          ? await hooks.resolveRuntime()
-          : await resolveOrcaUserDataPath({ pluginDir: getPluginDir() })
+          ? await hooks.resolveRuntime({ enableRuntimeSocketProbe: enableProbe })
+          : await resolveOrcaUserDataPath({
+              pluginDir: getPluginDir(),
+              enableRuntimeSocketProbe: enableProbe
+            })
         cachedUserDataPath = resolved.userDataPath
-        cachedRuntime = resolved.runtime
+        cachedRuntime = enableProbe ? resolved.runtime : null
       }
       const reader = hooks?.readOrchDispatchDetail ?? readOrchDispatchDetail
       return toStrictJson(
         await reader(input.dispatchId, {
           userDataPath: cachedUserDataPath,
-          runtime: cachedRuntime?.metadata ?? null,
+          runtime: enableProbe ? (cachedRuntime?.metadata ?? null) : null,
+          enableRuntimeSocketProbe: enableProbe,
           signal
         })
       )
@@ -1079,6 +1106,9 @@ export default function activate(orca: OrcaWorkerApi): void {
   disposables.push(
     orca.settings.onDidChange(() => {
       void loadSettings().then(() => {
+        if (!settings.enableRuntimeSocketProbe) {
+          cachedRuntime = null
+        }
         ensureSse(null)
         restartPolling()
         void refresh({ forceRefresh: true, broadcast: true })

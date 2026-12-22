@@ -1026,4 +1026,94 @@ describe('swarm-radar worker', () => {
     assert.ok(pushed)
     assert.ok(snapshotUtf8Bytes(pushed!.payload) < SNAPSHOT_BUDGET_BYTES)
   })
+
+  test('gates runtime socket probe in worker behind enableRuntimeSocketProbe setting (default false)', async () => {
+    const resolveCalls: boolean[] = []
+    const orchCalls: { enable: boolean; hasRuntime: boolean }[] = []
+    const detailCalls: { enable: boolean; hasRuntime: boolean }[] = []
+
+    const fakeRuntime = {
+      userDataPath: '/tmp/ud',
+      metadata: {
+        runtimeId: 'rt-test',
+        pid: 1234,
+        endpoint: '/tmp/orca.sock',
+        authToken: 'test-token'
+      }
+    }
+
+    __setWorkerHooksForTest({
+      disablePolling: true,
+      disableSse: true,
+      now: () => NOW,
+      resolveRuntime: async (opts) => {
+        const enabled = Boolean(opts?.enableRuntimeSocketProbe)
+        resolveCalls.push(enabled)
+        // Even if a buggy resolver returned runtime while disabled, worker must drop it to null
+        return { userDataPath: '/tmp/ud', runtime: fakeRuntime }
+      },
+      collectSwarms: async () => ({ swarms: [], warnings: [] }),
+      collectOrchestration: async (opts) => {
+        orchCalls.push({
+          enable: Boolean(opts.enableRuntimeSocketProbe),
+          hasRuntime: Boolean(opts.runtime)
+        })
+        return emptyOrch()
+      },
+      readOrchDispatchDetail: async (dispatchId, opts) => {
+        detailCalls.push({
+          enable: Boolean(opts?.enableRuntimeSocketProbe),
+          hasRuntime: Boolean(opts?.runtime)
+        })
+        return {
+          dispatchId,
+          source: opts?.enableRuntimeSocketProbe && opts?.runtime ? 'runtime' : 'archive',
+          lines: [opts?.enableRuntimeSocketProbe ? 'LIVE' : 'DB_ONLY'],
+          truncated: false
+        }
+      }
+    })
+
+    // 1. Default settings (enableRuntimeSocketProbe omitted -> false)
+    const host = mockHost({
+      settings: { sourceMode: 'local' },
+      results: {
+        'workspace.list': { workspaces: [], truncated: false },
+        'statusBar.update': { ok: true }
+      }
+    })
+
+    worker = await mountWorker(workerMain, { host })
+    await worker.request('radar.snapshot', { forceRefresh: true })
+    assert.deepEqual(resolveCalls, [false])
+    assert.deepEqual(orchCalls, [{ enable: false, hasRuntime: false }])
+
+    const detailOff = await worker.request('radar.orchDispatchDetail', { dispatchId: 'ctx_1' })
+    assert.equal(detailOff.source, 'archive')
+    assert.deepEqual(detailOff.lines, ['DB_ONLY'])
+    assert.deepEqual(detailCalls, [{ enable: false, hasRuntime: false }])
+
+    // 2. Explicitly opt in via settings (enableRuntimeSocketProbe: true)
+    host.respond('settings.get', {
+      settings: { sourceMode: 'local', enableRuntimeSocketProbe: true }
+    })
+    await worker.request('radar.snapshot', { forceRefresh: true })
+    assert.equal(resolveCalls[resolveCalls.length - 1], true)
+    assert.deepEqual(orchCalls[orchCalls.length - 1], { enable: true, hasRuntime: true })
+
+    const detailOn = await worker.request('radar.orchDispatchDetail', { dispatchId: 'ctx_1' })
+    assert.equal(detailOn.source, 'runtime')
+    assert.deepEqual(detailOn.lines, ['LIVE'])
+    assert.deepEqual(detailCalls[detailCalls.length - 1], { enable: true, hasRuntime: true })
+
+    // 3. Opt back out -> drops runtime immediately
+    host.respond('settings.get', {
+      settings: { sourceMode: 'local', enableRuntimeSocketProbe: false }
+    })
+    await worker.request('radar.snapshot', { forceRefresh: true })
+    assert.deepEqual(orchCalls[orchCalls.length - 1], { enable: false, hasRuntime: false })
+    const detailOffAgain = await worker.request('radar.orchDispatchDetail', { dispatchId: 'ctx_1' })
+    assert.equal(detailOffAgain.source, 'archive')
+    assert.deepEqual(detailCalls[detailCalls.length - 1], { enable: false, hasRuntime: false })
+  })
 })

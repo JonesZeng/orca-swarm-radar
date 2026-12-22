@@ -158,6 +158,7 @@ export async function collectOrchestration(options: {
   userDataPath?: string | null
   dbPath?: string | null
   runtime?: RuntimeMetadata | null
+  enableRuntimeSocketProbe?: boolean
   signal?: AbortSignal
 } = {}): Promise<RawOrchData> {
   const warnings: string[] = []
@@ -166,19 +167,20 @@ export async function collectOrchestration(options: {
   const dbPath =
     options.dbPath ?? (options.userDataPath ? join(options.userDataPath, 'orchestration.db') : null)
 
-  // Optional live runtime probe for freshest gate / worker list when connected
+  // Optional opt-in live runtime probe for freshest gate / worker list when explicitly enabled
   const runtimeGates = new Map<string, RawOrchGate>()
   const runtimeWorkerByDispatch = new Map<string, Record<string, unknown>>()
-  if (options.runtime) {
+  const runtime = options.enableRuntimeSocketProbe === true ? options.runtime : null
+  if (runtime) {
     try {
       const [gateRes, workerRes] = await Promise.all([
-        callRuntimeReadOnly(options.runtime, {
+        callRuntimeReadOnly(runtime, {
           method: 'orchestration.gateList',
           params: {},
           timeoutMs: 2500,
           signal: options.signal
         }),
-        callRuntimeReadOnly(options.runtime, {
+        callRuntimeReadOnly(runtime, {
           method: 'orchestration.workerList',
           params: {},
           timeoutMs: 2500,
@@ -568,7 +570,10 @@ function extractLinesFromArchive(kind: string, content: string, maxLines = 60): 
 
 /**
  * Lazy detail reader for an Orchestration dispatch:
- * tries live runtime `orchestration.workerRead` first, then falls back to `worker_terminal_archives`.
+ * - When `enableRuntimeSocketProbe === true` and `runtime` is provided, tries live read-only
+ *   `orchestration.workerRead` first.
+ * - Otherwise (the default), skips the runtime socket completely and reads `worker_terminal_archives`
+ *   or falls back cleanly to read-only `orchestration.db` progress/result/note summary lines.
  */
 export async function readOrchDispatchDetail(
   dispatchId: string,
@@ -576,6 +581,7 @@ export async function readOrchDispatchDetail(
     userDataPath?: string | null
     dbPath?: string | null
     runtime?: RuntimeMetadata | null
+    enableRuntimeSocketProbe?: boolean
     signal?: AbortSignal
   } = {}
 ): Promise<OrchDispatchDetail> {
@@ -589,7 +595,8 @@ export async function readOrchDispatchDetail(
     }
   }
 
-  if (options.runtime) {
+  const probeEnabled = options.enableRuntimeSocketProbe === true
+  if (probeEnabled && options.runtime) {
     const res = await callRuntimeReadOnly(options.runtime, {
       method: 'orchestration.workerRead',
       params: { dispatch: dispatchId },
@@ -621,11 +628,90 @@ export async function readOrchDispatchDetail(
       const kind = asStr(q.rows[0].kind, 'terminal_tail')
       const content = asStr(q.rows[0].content, '')
       const extracted = extractLinesFromArchive(kind, content)
-      return {
-        dispatchId,
-        source: 'archive',
-        lines: extracted.lines,
-        truncated: extracted.truncated
+      if (extracted.lines.length > 0) {
+        return {
+          dispatchId,
+          source: 'archive',
+          lines: extracted.lines,
+          truncated: extracted.truncated
+        }
+      }
+    }
+
+    // Fall back cleanly to read-only DB progress/result/note fields without touching the runtime socket
+    const fallbackBatch = await querySqliteBatchReadOnly(dbPath, [
+      {
+        key: 'dispatch',
+        sql: `SELECT d.status, d.progress_note, d.last_failure, d.termination_reason, t.result AS task_result
+                FROM dispatch_contexts d
+           LEFT JOIN tasks t ON t.id = d.task_id
+               WHERE d.id = ?
+               LIMIT 1`,
+        params: [dispatchId],
+        optional: true
+      },
+      {
+        key: 'worker',
+        sql: `SELECT state, last_error
+                FROM worker_dispatches
+               WHERE dispatch_id = ?
+               LIMIT 1`,
+        params: [dispatchId],
+        optional: true
+      }
+    ])
+
+    const dRow = fallbackBatch.results.dispatch[0]
+    const wRow = fallbackBatch.results.worker[0]
+    if (dRow || wRow) {
+      const lines: string[] = []
+      const status = asNullableStr(dRow?.status)
+      const workerState = asNullableStr(wRow?.state)
+      const progressNote = asNullableStr(dRow?.progress_note)
+      const lastFailure = asNullableStr(dRow?.last_failure)
+      const workerLastError = asNullableStr(wRow?.last_error)
+      const terminationReason = asNullableStr(dRow?.termination_reason)
+      const taskResult = asNullableStr(dRow?.task_result)
+
+      if (status || workerState) {
+        const stateParts = [status ? `dispatch=${status}` : '', workerState ? `worker=${workerState}` : ''].filter(Boolean)
+        lines.push(`Status: ${stateParts.join(' · ')}`)
+      }
+      if (progressNote) {
+        for (const ln of progressNote.split(/\r?\n/).filter((l) => l.trim().length > 0)) {
+          lines.push(`Progress: ${ln.slice(0, 280)}`)
+        }
+      }
+      if (lastFailure) {
+        lines.push(`Failure: ${lastFailure.slice(0, 280)}`)
+      }
+      if (workerLastError && workerLastError !== lastFailure) {
+        lines.push(`Worker error: ${workerLastError.slice(0, 280)}`)
+      }
+      if (terminationReason) {
+        lines.push(`Termination: ${terminationReason.slice(0, 280)}`)
+      }
+      if (taskResult) {
+        const resLines = taskResult
+          .split(/\r?\n/)
+          .map((l) => l.trimEnd())
+          .filter((l) => l.length > 0)
+        for (let i = 0; i < resLines.length; i += 1) {
+          lines.push(`${i === 0 ? 'Result: ' : '  '}${resLines[i].slice(0, 280)}`)
+        }
+      }
+
+      if (lines.length > 0) {
+        const probeNote = !probeEnabled
+          ? 'Showing read-only orchestration.db summary (live runtime socket probe is disabled by default; enable "enableRuntimeSocketProbe" in settings for live worker terminal logs).'
+          : undefined
+        return {
+          dispatchId,
+          source: 'archive',
+          lines: lines.slice(-60),
+          truncated: lines.length > 60,
+          ...(probeNote ? { warning: probeNote } : {})
+        }
       }
     }
   }
@@ -635,6 +721,8 @@ export async function readOrchDispatchDetail(
     source: 'none',
     lines: [],
     truncated: false,
-    warning: 'No live output or terminal archive available for this dispatch yet.'
+    warning: probeEnabled
+      ? 'No live output or terminal archive available for this dispatch yet.'
+      : 'No terminal archive or orchestration.db summary available for this dispatch yet. Enable the opt-in "enableRuntimeSocketProbe" setting for live worker terminal logs.'
   }
 }

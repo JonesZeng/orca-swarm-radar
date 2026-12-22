@@ -294,6 +294,7 @@ export interface RadarSettings {
   stallThresholdMin: number
   activeWindowHours: number
   pollIntervalSec: number
+  enableRuntimeSocketProbe: boolean
 }
 
 declare module 'orca' {

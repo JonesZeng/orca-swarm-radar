@@ -16,7 +16,12 @@ import {
   readOrchDispatchDetail,
   type RawOrchData
 } from './collectors/orchestration.ts'
-import { platformUserDataPath } from './collectors/runtime-client.ts'
+import {
+  locateLocalRuntime,
+  platformUserDataPath,
+  type LocatedRuntime,
+  type RuntimeMetadata
+} from './collectors/runtime-client.ts'
 import {
   collectSwarms,
   readSwarmMemberTranscript,
@@ -36,6 +41,7 @@ export const DEFAULT_EXTRA_AGY_ROOTS = ''
 export const DEFAULT_POLL_SEC = 3
 export const DEFAULT_STALL_MIN = 10
 export const DEFAULT_ACTIVE_HOURS = 24
+export const DEFAULT_ENABLE_RUNTIME_SOCKET_PROBE = false
 export const DEFAULT_KEEPALIVE_MS = 15_000
 
 export function resolveDefaultUserDataDir(
@@ -62,8 +68,13 @@ export interface WebServerCollectorHooks {
   }) => Promise<{ swarms: RawSwarmData[]; warnings: string[] }>
   collectOrchestration?: (opts: {
     userDataPath?: string | null
-    runtime?: null
+    runtime?: RuntimeMetadata | null
+    enableRuntimeSocketProbe?: boolean
   }) => Promise<RawOrchData>
+  resolveRuntime?: (opts: {
+    userDataPath?: string | null
+    enableRuntimeSocketProbe: boolean
+  }) => Promise<LocatedRuntime | null>
   readSwarmMemberTranscript?: typeof readSwarmMemberTranscript
   readOrchDispatchDetail?: typeof readOrchDispatchDetail
   now?: () => number
@@ -77,6 +88,7 @@ export interface SwarmRadarWebServerOptions {
   pollIntervalSec?: number
   stallThresholdMin?: number
   activeWindowHours?: number
+  enableRuntimeSocketProbe?: boolean
   includeDefaultRoots?: boolean
   pluginRootDir?: string
   distDir?: string
@@ -144,6 +156,23 @@ function readCliFlag(args: readonly string[], name: string): string | undefined 
   return undefined
 }
 
+function readCliBoolFlag(args: readonly string[], name: string): boolean | undefined {
+  const eqPrefix = `${name}=`
+  const noFlag = name.startsWith('--') ? `--no-${name.slice(2)}` : ''
+  let result: boolean | undefined
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i]
+    if (arg === name) {
+      result = true
+    } else if (noFlag && arg === noFlag) {
+      result = false
+    } else if (arg.startsWith(eqPrefix)) {
+      result = parseBoolParam(arg.slice(eqPrefix.length))
+    }
+  }
+  return result
+}
+
 export function parseCliOptions(
   argv: readonly string[] = process.argv.slice(2),
   env: Record<string, string | undefined> = process.env
@@ -178,6 +207,12 @@ export function parseCliOptions(
     1,
     168
   )
+  const cliRuntimeProbe = readCliBoolFlag(argv, '--enable-runtime-socket-probe')
+  const enableRuntimeSocketProbe =
+    cliRuntimeProbe !== undefined
+      ? cliRuntimeProbe
+      : parseBoolParam(env.SWARM_RADAR_ENABLE_RUNTIME_SOCKET_PROBE ?? null) ||
+        DEFAULT_ENABLE_RUNTIME_SOCKET_PROBE
 
   return {
     host,
@@ -186,7 +221,8 @@ export function parseCliOptions(
     extraAgyRoots,
     pollIntervalSec,
     stallThresholdMin,
-    activeWindowHours
+    activeWindowHours,
+    enableRuntimeSocketProbe
   }
 }
 
@@ -720,7 +756,7 @@ async function readPluginVersion(pluginRootDir: string): Promise<string> {
   } catch {
     // Fallback below
   }
-  return '1.0.0'
+  return '1.0.1'
 }
 
 export function createSwarmRadarWebServer(
@@ -734,6 +770,7 @@ export function createSwarmRadarWebServer(
   const pollIntervalSec = clampInt(options.pollIntervalSec, DEFAULT_POLL_SEC, 1, 60)
   const stallThresholdMin = clampInt(options.stallThresholdMin, DEFAULT_STALL_MIN, 1, 240)
   const activeWindowHours = clampInt(options.activeWindowHours, DEFAULT_ACTIVE_HOURS, 1, 168)
+  const enableRuntimeSocketProbe = options.enableRuntimeSocketProbe === true
   const includeDefaultRoots = options.includeDefaultRoots ?? true
   const keepaliveIntervalMs = Math.max(250, options.keepaliveIntervalMs ?? DEFAULT_KEEPALIVE_MS)
   const pluginRootDir = resolve(options.pluginRootDir ?? defaultPluginRootDir())
@@ -789,6 +826,19 @@ export function createSwarmRadarWebServer(
     }
   }
 
+  async function resolveOptInRuntime(): Promise<RuntimeMetadata | null> {
+    if (!enableRuntimeSocketProbe) {
+      return null
+    }
+    const located = hooks?.resolveRuntime
+      ? await hooks.resolveRuntime({ userDataPath, enableRuntimeSocketProbe: true })
+      : await locateLocalRuntime({
+          env: userDataPath ? { ...process.env, ORCA_USER_DATA_PATH: userDataPath } : process.env,
+          matchPpidOnly: false
+        })
+    return located?.metadata ?? null
+  }
+
   async function runRefresh(opts: {
     includeArchive?: boolean
     forceRefresh?: boolean
@@ -801,6 +851,7 @@ export function createSwarmRadarWebServer(
     }
 
     const work = (async (): Promise<ObserverSnapshot> => {
+      const runtimeMeta = enableRuntimeSocketProbe ? await resolveOptInRuntime() : null
       const [swarmRes, orchRes] = await Promise.all([
         hooks?.collectSwarms
           ? hooks.collectSwarms({
@@ -816,11 +867,13 @@ export function createSwarmRadarWebServer(
         hooks?.collectOrchestration
           ? hooks.collectOrchestration({
               userDataPath,
-              runtime: null
+              runtime: runtimeMeta,
+              enableRuntimeSocketProbe
             })
           : collectOrchestration({
               userDataPath,
-              runtime: null
+              runtime: runtimeMeta,
+              enableRuntimeSocketProbe
             })
       ])
 
@@ -1030,7 +1083,7 @@ export function createSwarmRadarWebServer(
       return
     }
 
-    // 7. Lazy Orchestration dispatch output tail API (read-only archive in standalone mode)
+    // 7. Lazy Orchestration dispatch output tail API (read-only DB/archive by default; opt-in runtime socket probe when enabled)
     if (pathname === '/api/orch-dispatch') {
       const dispatchId = parsedUrl.searchParams.get('dispatchId')?.trim() ?? ''
       if (!dispatchId) {
@@ -1039,10 +1092,12 @@ export function createSwarmRadarWebServer(
         })
         return
       }
+      const runtimeMeta = enableRuntimeSocketProbe ? await resolveOptInRuntime() : null
       const reader = hooks?.readOrchDispatchDetail ?? readOrchDispatchDetail
       const detail: OrchDispatchDetail = await reader(dispatchId, {
         userDataPath,
-        runtime: null
+        runtime: runtimeMeta,
+        enableRuntimeSocketProbe
       })
       sendJson(res, 200, detail)
       return
@@ -1269,7 +1324,7 @@ if (isMainModule()) {
     .start()
     .then(({ url }) => {
       console.log(
-        `[swarm-radar-web] Listening on ${url} (read-only; userData=${cliOpts.userDataPath ?? 'none'})`
+        `[swarm-radar-web] Listening on ${url} (read-only; userData=${cliOpts.userDataPath ?? 'none'}; runtimeSocketProbe=${cliOpts.enableRuntimeSocketProbe ? 'enabled' : 'disabled'})`
       )
     })
     .catch((err) => {

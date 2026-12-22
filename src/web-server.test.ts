@@ -242,7 +242,7 @@ describe('swarm-radar standalone web server', () => {
     }
     assert.equal(health.ok, true)
     assert.equal(health.service, 'swarm-radar-web')
-    assert.equal(health.version, '1.0.0')
+    assert.equal(health.version, '1.0.1')
     assert.equal(health.generatedAtMs, NOW)
     assert.equal(health.statusBar.text, 'Swarm 1/1')
     assert.equal(health.counts.swarmWorking, 1)
@@ -446,6 +446,18 @@ describe('swarm-radar standalone web server', () => {
     assert.equal(parsed.pollIntervalSec, 5)
     assert.equal(parsed.stallThresholdMin, 15)
     assert.equal(parsed.activeWindowHours, 48)
+    assert.equal(parsed.enableRuntimeSocketProbe, false)
+
+    const parsedCliProbe = parseCliOptions(['--enable-runtime-socket-probe'], {})
+    assert.equal(parsedCliProbe.enableRuntimeSocketProbe, true)
+
+    const parsedEnvProbe = parseCliOptions([], { SWARM_RADAR_ENABLE_RUNTIME_SOCKET_PROBE: '1' })
+    assert.equal(parsedEnvProbe.enableRuntimeSocketProbe, true)
+
+    const parsedNoProbe = parseCliOptions(['--no-enable-runtime-socket-probe'], {
+      SWARM_RADAR_ENABLE_RUNTIME_SOCKET_PROBE: '1'
+    })
+    assert.equal(parsedNoProbe.enableRuntimeSocketProbe, false)
 
     const rewritten = rewriteRelativeTsImports(
       `import { a } from './helper.ts';\nimport { layout } from './dag-layout';\nexport { b } from "../model/json.ts";\nexport { c } from "../model/dag";\nimport { d } from './already.js';\nconst p = import('./lazy');`
@@ -484,10 +496,10 @@ describe('swarm-radar standalone web server', () => {
 
     // Present -> 200 with zip headers and checksum
     writeFileSync(join(distDir, 'swarm-radar-latest.zip'), 'stale', 'utf8')
-    writeFileSync(join(distDir, 'swarm-radar-1.0.0.zip'), 'PK\x03\x04fakezipdata', 'utf8')
+    writeFileSync(join(distDir, 'swarm-radar-1.0.1.zip'), 'PK\x03\x04fakezipdata', 'utf8')
     writeFileSync(
-      join(distDir, 'swarm-radar-1.0.0.zip.sha256'),
-      'deadbeef  swarm-radar-1.0.0.zip\n',
+      join(distDir, 'swarm-radar-1.0.1.zip.sha256'),
+      'deadbeef  swarm-radar-1.0.1.zip\n',
       'utf8'
     )
 
@@ -496,13 +508,102 @@ describe('swarm-radar standalone web server', () => {
     assert.equal(zipRes.headers['content-type'], 'application/zip')
     assert.equal(
       zipRes.headers['content-disposition'],
-      'attachment; filename="swarm-radar-1.0.0.zip"'
+      'attachment; filename="swarm-radar-1.0.1.zip"'
     )
     assert.equal(zipRes.body, 'PK\x03\x04fakezipdata')
 
     const shaRes = await rawHttpGet(host, port, '/download/swarm-radar.zip.sha256')
     assert.equal(shaRes.statusCode, 200)
     assert.ok(String(shaRes.headers['content-type']).includes('text/plain'))
-    assert.equal(shaRes.body, 'deadbeef  swarm-radar-1.0.0.zip\n')
+    assert.equal(shaRes.body, 'deadbeef  swarm-radar-1.0.1.zip\n')
+  })
+
+  test('disables runtime socket probe by default and only resolves runtime when opted in', async () => {
+    let resolveCount = 0
+    const orchSeen: { enable: boolean; hasRuntime: boolean }[] = []
+    const detailSeen: { enable: boolean; hasRuntime: boolean }[] = []
+
+    const fakeLocated = {
+      userDataPath: '/tmp/ud',
+      metadata: {
+        runtimeId: 'rt-web',
+        pid: 99,
+        endpoint: '/tmp/orca.sock',
+        authToken: 'web-token'
+      }
+    }
+
+    // 1. Default (disabled)
+    activeServer = createSwarmRadarWebServer({
+      host: '127.0.0.1',
+      port: 0,
+      disablePolling: true,
+      hooks: {
+        now: () => NOW,
+        resolveRuntime: async () => {
+          resolveCount += 1
+          return fakeLocated
+        },
+        collectSwarms: async () => ({ swarms: [], warnings: [] }),
+        collectOrchestration: async (opts) => {
+          orchSeen.push({
+            enable: Boolean(opts.enableRuntimeSocketProbe),
+            hasRuntime: Boolean(opts.runtime)
+          })
+          return emptyOrch()
+        },
+        readOrchDispatchDetail: async (dispatchId, opts) => {
+          detailSeen.push({
+            enable: Boolean(opts?.enableRuntimeSocketProbe),
+            hasRuntime: Boolean(opts?.runtime)
+          })
+          return { dispatchId, source: 'archive', lines: ['DB'], truncated: false }
+        }
+      }
+    })
+    const off = await activeServer.start()
+    await rawHttpGet(off.host, off.port, '/api/snapshot?forceRefresh=1')
+    await rawHttpGet(off.host, off.port, '/api/orch-dispatch?dispatchId=ctx_1')
+    assert.equal(resolveCount, 0)
+    assert.deepEqual(orchSeen, [{ enable: false, hasRuntime: false }])
+    assert.deepEqual(detailSeen, [{ enable: false, hasRuntime: false }])
+    await activeServer.close()
+    activeServer = undefined
+
+    // 2. Opt-in (enabled)
+    activeServer = createSwarmRadarWebServer({
+      host: '127.0.0.1',
+      port: 0,
+      disablePolling: true,
+      enableRuntimeSocketProbe: true,
+      hooks: {
+        now: () => NOW,
+        resolveRuntime: async () => {
+          resolveCount += 1
+          return fakeLocated
+        },
+        collectSwarms: async () => ({ swarms: [], warnings: [] }),
+        collectOrchestration: async (opts) => {
+          orchSeen.push({
+            enable: Boolean(opts.enableRuntimeSocketProbe),
+            hasRuntime: Boolean(opts.runtime)
+          })
+          return emptyOrch()
+        },
+        readOrchDispatchDetail: async (dispatchId, opts) => {
+          detailSeen.push({
+            enable: Boolean(opts?.enableRuntimeSocketProbe),
+            hasRuntime: Boolean(opts?.runtime)
+          })
+          return { dispatchId, source: 'runtime', lines: ['LIVE'], truncated: false }
+        }
+      }
+    })
+    const on = await activeServer.start()
+    await rawHttpGet(on.host, on.port, '/api/snapshot?forceRefresh=1')
+    await rawHttpGet(on.host, on.port, '/api/orch-dispatch?dispatchId=ctx_1')
+    assert.equal(resolveCount, 2)
+    assert.deepEqual(orchSeen[orchSeen.length - 1], { enable: true, hasRuntime: true })
+    assert.deepEqual(detailSeen[detailSeen.length - 1], { enable: true, hasRuntime: true })
   })
 })

@@ -2,6 +2,8 @@
 
 **Signal-first, read-only observer for AGY `/swarm` sessions and Orca Orchestration runs.**
 
+> **Unofficial Community Plugin**: Swarm Radar is an independent, unofficial community plugin. It is not affiliated with, sponsored by, or endorsed by Orca / Stably AI or Google Antigravity.
+
 Swarm Radar brings clarity to multi-agent runs without injecting prompts, touching terminals, or writing to agent state. It surfaces pending decision gates, failures, and stalls first, maps complex `1×8` swarms and multi-stage orchestration DAGs cleanly across narrow sidebars or wide screens, anchors automatically to your active Orca workspace, and lets you triage attention items from the keyboard.
 
 ![Swarm Radar overview](media/cover.png)
@@ -59,6 +61,28 @@ Configure under **Settings → Plugins → Swarm Radar**:
 | `stallThresholdMin` | `integer` (`1–240`) | `10` | Flag active Swarm members or Orchestration workers with no recent activity past this threshold. |
 | `activeWindowHours` | `integer` (`1–168`) | `24` | Swarms and runs updated within this window stay in Active Focus; older ones collapse into Archive. |
 | `pollIntervalSec` | `integer` (`1–60`) | `3` | Background polling interval for status bar and live panel updates. |
+| `enableRuntimeSocketProbe` | `boolean` | `false` | Optional read-only opt-in: read local `orca-runtime.json` (`authToken`) and query Orca's local runtime socket via read-only orchestration RPCs for live worker terminal logs until official Host APIs cover orchestration state. Disabled by default (uses read-only `orchestration.db` only). |
+
+## Data Accessed & Privacy
+
+Swarm Radar is strictly **read-only** for all Orca and AGY data sources and **never writes outside plugin-owned storage (`storage:own`)**.
+
+1. **Local files & directories read (read-only)**:
+   - Orca Orchestration SQLite database: `<orca-user-data>/orchestration.db`
+   - AGY `/swarm` directories (JSON/JSONL state, bounded transcript tail reads, and read-only `conversation_summaries.db`):
+     - `<orca-user-data>/agy-sessions/*/brain/` and `<orca-user-data>/antigravity-acp/brain/`
+     - `~/.gemini/antigravity-cli/brain/`
+     - `~/.gemini/antigravity/brain/`
+     - Any user-configured directories in `extraAgyRoots`
+2. **Optional opt-in runtime socket probe (`enableRuntimeSocketProbe`, default `false`)**:
+   - **Disabled by default**: Swarm Radar does **not** read `orca-runtime.json`, does **not** read `authToken`, and does **not** open Orca's internal runtime socket unless you explicitly enable `enableRuntimeSocketProbe`.
+   - **When explicitly enabled by the user**: reads `<orca-user-data>/orca-runtime.json` (`authToken` and local socket endpoint; **never** reads `deviceToken`) and invokes only strictly read-only orchestration RPCs (`orchestration.gateList`, `orchestration.workerList`, `orchestration.workerRead`, enforced by the `READ_ONLY_RUNTIME_METHODS` allowlist in `src/collectors/runtime-client.ts`) as a temporary read-only workaround until official Orca Host APIs expose orchestration state.
+3. **SQLite read-only subprocess fallbacks (`src/collectors/sqlite-ro.ts`)**:
+   - Prefers Node.js's built-in `node:sqlite` (`DatabaseSync` opened with `{ readOnly: true }`).
+   - Only when `node:sqlite` is unavailable or blocked by read-only WAL/SHM permissions, falls back to local read-only `sqlite3 -readonly -json` or `python3` (`sqlite3` with `?mode=ro` URI) subprocesses.
+4. **Network**:
+   - **Zero outbound network requests** in default `local` mode or `auto` mode with an empty `remoteApiUrl`.
+   - No telemetry, analytics, crash reporting, or external CDNs. Outbound HTTP/SSE calls occur only when you explicitly configure `remoteApiUrl`.
 
 ## Transparent Permissions
 
@@ -90,8 +114,11 @@ Environment variables (all optional):
 - `SWARM_RADAR_POLL_SEC` (default `3`)
 - `SWARM_RADAR_STALL_MIN` (default `10`)
 - `SWARM_RADAR_ACTIVE_HOURS` (default `24`)
+- `SWARM_RADAR_ENABLE_RUNTIME_SOCKET_PROBE` (default `0` / disabled; set to `1` or pass `--enable-runtime-socket-probe` to opt into local read-only `orca-runtime.json` socket queries for live worker logs)
 
 The server is strictly `GET`-only (`405 Method Not Allowed` on write methods), serves the same `Swarm Map` UI with a light/dark toggle at `/`, exposes `/healthz`, `/api/snapshot`, `/api/events` (SSE), `/api/swarm-member`, and `/api/orch-dispatch`, and can be pointed to from Orca Desktop via `remoteApiUrl`.
+
+> **Security Warning**: Do **not** bind `--host` to a non-loopback address (such as `0.0.0.0`) on an untrusted network without placing an authenticated reverse proxy or private tunnel (for example, SSH port-forwarding or a private mesh VPN) in front of it. `/api/snapshot`, `/api/swarm-member`, and `/api/orch-dispatch` serve local session metadata, board posts, and transcript tails without built-in authentication.
 
 ## Development & Verification
 

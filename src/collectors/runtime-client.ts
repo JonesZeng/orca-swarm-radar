@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { existsSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { createConnection, type Socket } from 'node:net'
 import { homedir } from 'node:os'
@@ -216,8 +217,12 @@ export async function locateLocalRuntime(options: {
 }
 
 /**
- * Resolves the best Orca userDataPath for read-only DB and agy-sessions discovery,
- * even when the local runtime socket is not active (e.g. unit tests or offline inspection).
+ * Resolves the best Orca userDataPath for read-only DB and agy-sessions discovery.
+ *
+ * When `enableRuntimeSocketProbe` is `false` (the default), this function NEVER reads
+ * `orca-runtime.json` or `authToken` and always returns `runtime: null`.
+ * Only when `enableRuntimeSocketProbe` is explicitly `true` does it probe `orca-runtime.json`
+ * for the local read-only runtime socket endpoint.
  */
 export async function resolveOrcaUserDataPath(options: {
   pluginDir?: string
@@ -225,29 +230,87 @@ export async function resolveOrcaUserDataPath(options: {
   platform?: string
   home?: string
   ppid?: number
+  enableRuntimeSocketProbe?: boolean
   read?: (p: string) => Promise<string>
+  exists?: (p: string) => boolean
 } = {}): Promise<{ userDataPath: string | null; runtime: LocatedRuntime | null }> {
-  const runtime = await locateLocalRuntime({ ...options, matchPpidOnly: true })
-  if (runtime) {
-    return { userDataPath: runtime.userDataPath, runtime }
-  }
+  const enableProbe = options.enableRuntimeSocketProbe === true
   const env = options.env ?? process.env
+  const platform = options.platform ?? process.platform
+  const home = options.home ?? homedir()
+  const ppid = options.ppid ?? process.ppid
+  const read = options.read ?? ((p: string) => readFile(p, 'utf8'))
+  const exists = options.exists ?? existsSync
+  const path = pathsFor(platform)
+
+  if (enableProbe) {
+    const runtime = await locateLocalRuntime({
+      ...options,
+      env,
+      platform,
+      home,
+      ppid,
+      read,
+      matchPpidOnly: true
+    })
+    if (runtime) {
+      return { userDataPath: runtime.userDataPath, runtime }
+    }
+    if (env.ORCA_USER_DATA_PATH) {
+      return { userDataPath: env.ORCA_USER_DATA_PATH, runtime: null }
+    }
+    if (env.ORCA_USER_DATA_DIR) {
+      return { userDataPath: env.ORCA_USER_DATA_DIR, runtime: null }
+    }
+    const fallback = await locateLocalRuntime({
+      ...options,
+      env,
+      platform,
+      home,
+      ppid,
+      read,
+      matchPpidOnly: false
+    })
+    if (fallback) {
+      return { userDataPath: fallback.userDataPath, runtime: null }
+    }
+    return {
+      userDataPath: platformUserDataPath({ env, platform, home }),
+      runtime: null
+    }
+  }
+
+  // Default (enableRuntimeSocketProbe === false):
+  // Never read orca-runtime.json or authToken; resolve userDataPath solely for read-only DB/swarm files.
   if (env.ORCA_USER_DATA_PATH) {
     return { userDataPath: env.ORCA_USER_DATA_PATH, runtime: null }
   }
   if (env.ORCA_USER_DATA_DIR) {
     return { userDataPath: env.ORCA_USER_DATA_DIR, runtime: null }
   }
-  const fallback = await locateLocalRuntime({ ...options, matchPpidOnly: false })
-  if (fallback) {
-    return { userDataPath: fallback.userDataPath, runtime: null }
+  const parentArgs = await readParentArgs(ppid, platform, read)
+  const flagged = userDataDirFlag(parentArgs)
+  if (flagged) {
+    return { userDataPath: flagged, runtime: null }
+  }
+  const candidates = userDataCandidates({
+    pluginDir: options.pluginDir,
+    env,
+    platform,
+    home,
+    parentArgs
+  })
+  for (const candidate of candidates) {
+    if (
+      exists(path.join(candidate, 'orchestration.db')) ||
+      exists(path.join(candidate, 'agy-sessions')) ||
+      exists(path.join(candidate, 'antigravity-acp'))
+    ) {
+      return { userDataPath: candidate, runtime: null }
+    }
   }
   return {
-    userDataPath: platformUserDataPath({
-      env,
-      platform: options.platform ?? process.platform,
-      home: options.home ?? homedir()
-    }),
+    userDataPath: platformUserDataPath({ env, platform, home }),
     runtime: null
   }
 }

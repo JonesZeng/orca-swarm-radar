@@ -4,9 +4,9 @@
   "id": "swarm-radar",
   "publisher": "joneszeng",
   "name": "Swarm Radar",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "license": "MIT",
-  "description": "Signal-first read-only observer for AGY /swarm sessions and Orca Orchestration runs with adaptive topology maps, workspace auto-anchoring, and keyboard triage.",
+  "description": "Unofficial community plugin: signal-first read-only observer for AGY /swarm sessions and Orca Orchestration runs with adaptive topology maps, workspace auto-anchoring, and keyboard triage.",
   "author": {
     "name": "JonesZeng",
     "url": "https://github.com/JonesZeng"
@@ -172,6 +172,13 @@
         "default": 3,
         "minimum": 1,
         "maximum": 60
+      },
+      {
+        "key": "enableRuntimeSocketProbe",
+        "title": "Enable live Orca runtime socket probe (opt-in)",
+        "description": "Optional read-only workaround: read local orca-runtime.json (authToken) and query Orca's local runtime socket via read-only orchestration RPCs for live worker terminal logs until official Host APIs cover orchestration state. Disabled by default (uses read-only orchestration.db only).",
+        "type": "boolean",
+        "default": false
       }
     ]
   }
